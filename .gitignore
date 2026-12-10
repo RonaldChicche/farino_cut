@@ -1,0 +1,18 @@
+# Generados por herramientas de pruebas en navegador
+.playwright-mcp/
+
+# Sistema
+.DS_Store
+
+# Python
+__pycache__/
+*.py[oc]
+.venv/
+.pytest_cache/
+
+# Node / web
+node_modules/
+dist/
+
+# Datos locales del servidor
+server/data/
