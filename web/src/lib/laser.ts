@@ -44,3 +44,31 @@ export function laserPortError(value: number | null, kind: 'ctrl' | 'tool'): str
     ? 'En la caja de control el puerto es un número entero de 0 a 15.'
     : 'En la herramienta el puerto es 0 o 1.'
 }
+
+// Pines del conector M12 de la muñeca (manual Fairino, fig. 3.5-5): DO0 en el pin 6, DO1 en el pin 7.
+export const TOOL_PINS = [6, 7] as const
+
+// Nombre que el operador ve en el equipo: pin del conector de la muñeca, o borne de la regleta del gabinete.
+// Gabinete: 0-7 son DO0-DO7 y 8-15 son CO0-CO7 (numeración del SDK).
+export function outputLabel(kind: 'ctrl' | 'tool', port: number): string {
+  if (kind === 'tool') return `Pin ${TOOL_PINS[port] ?? '?'}`
+  return port < 8 ? `DO${port}` : `CO${port - 8}`
+}
+
+export function outputPlace(kind: 'ctrl' | 'tool'): string {
+  return kind === 'tool' ? 'Muñeca' : 'Gabinete'
+}
+
+// Salidas que se prueban una por una al buscar cuál enciende el láser.
+export function outputCandidates(kind: 'ctrl' | 'tool'): number[] {
+  const max = kind === 'ctrl' ? CTRL_MAX_PORT : TOOL_MAX_PORT
+  return Array.from({ length: max + 1 }, (_, i) => i)
+}
+
+// Bit de la salida en la telemetría; null sin telemetría fresca.
+export function outputLive(robot: RobotState | null, kind: 'ctrl' | 'tool', port: number): boolean | null {
+  if (!robot || !robot.connected || robot.stale) return null
+  const mask = kind === 'ctrl' ? robot.ctrl_do : robot.tool_do
+  if (mask === undefined) return null
+  return ((mask >> port) & 1) === 1
+}

@@ -150,6 +150,10 @@ export interface LaserOutput {
   kind: 'ctrl' | 'tool'
 }
 
+export interface OutputTestResult extends LaserOutput {
+  seen_on: boolean
+}
+
 export type JobState =
   | 'ready'
   | 'verified'

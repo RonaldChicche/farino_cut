@@ -150,7 +150,7 @@ export function TableScreen() {
 
           <div className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-4 md:p-5">
             <h2 className="text-lg font-semibold tracking-tight">Salida del láser</h2>
-            <LaserOutputForm disabledReason={laserBlockReason} />
+            <LaserOutputForm disabledReason={laserBlockReason} testBlockReason={blockedReason} />
           </div>
 
           <div className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-4 md:p-5">

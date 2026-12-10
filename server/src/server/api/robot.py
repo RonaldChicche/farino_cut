@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -6,8 +7,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictInt, model_validator
 
 from server.api.jobs import send_frame
-from server.api.state import FRAME_UNSENT_WARNING, Services, get_services, laser_api
+from server.api.state import FRAME_UNSENT_WARNING, Services, StoreUnavailable, get_services, laser_api
 from server.recipes.models import DigitalOutput, check_port
+from server.robot.port import read_do
 
 AXES = {"x": 0, "y": 1, "z": 2, "rx": 3, "ry": 4, "rz": 5}
 LASER_KINDS = {"ctrl": "ctrl_box", "tool": "tool"}
@@ -17,6 +19,7 @@ JOG_MESSAGES = {
 }
 
 log = logging.getLogger(__name__)
+PULSE_S = 0.5  # duración fija de la prueba de una salida: no la decide el cliente
 CONNECT_FAILED = "No se pudo conectar al robot. Compruebe el cable y la alimentación e inténtelo de nuevo."
 
 router = APIRouter(prefix="/api/robot")
@@ -121,6 +124,50 @@ def put_laser_output(body: LaserIn, s: Services = Depends(get_services)) -> dict
             raise HTTPException(503, "No se pudo guardar outputs.json: la salida del láser no se cambió.") from exc
         s.table.save(current.model_copy(update={"laser_output": laser}))
     return _status(s)
+
+
+@router.post("/output-test")
+def output_test(body: LaserIn, s: Services = Depends(get_services)) -> dict:
+    """Enciende una salida medio segundo y la apaga, para que el operador vea qué enciende.
+
+    La salida se registra en outputs.json antes de encenderla: la parada y el arranque la apagan.
+    Si no se puede apagar, la celda queda bloqueada.
+    """
+    kind = LASER_KINDS[body.kind]
+    with s.ops_lock:
+        _refuse_if_busy(s, "Hay un trabajo activo: no se prueban salidas.")
+        if s.executor.cell_status()["cell_locked"]:
+            raise HTTPException(409, "La celda está bloqueada: desbloquéela antes de probar una salida.")
+        try:
+            s.outputs.add(body.port, kind)
+        except (OSError, StoreUnavailable) as exc:
+            raise HTTPException(503, "No se pudo registrar la salida: no se encendió nada.") from exc
+        try:
+            s.robot.set_do(body.port, kind, 1)
+        except Exception as exc:
+            log.warning("Prueba de salida: no se pudo encender %s %s: %s", kind, body.port, exc)
+            _pulse_off(s, body.port, kind)
+            raise HTTPException(503, "El robot no respondió: compruebe la conexión e inténtelo de nuevo.") from exc
+        seen_on = False
+        end = time.monotonic() + PULSE_S
+        while time.monotonic() < end:
+            state = s.robot.state()
+            seen_on = seen_on or (state.connected and bool(read_do(state, body.port, kind)))
+            time.sleep(0.05)
+        if not _pulse_off(s, body.port, kind):
+            raise HTTPException(503, "No se pudo confirmar que la salida se apagó: la celda quedó bloqueada.")
+    return {"port": body.port, "kind": body.kind, "seen_on": seen_on}
+
+
+def _pulse_off(s: Services, port: int, kind: str) -> bool:
+    """Apaga la salida de la prueba; si falla, bloquea la celda (unlock exige leerla en 0)."""
+    try:
+        s.robot.set_do(port, kind, 0)
+        return True
+    except Exception as exc:
+        log.warning("Prueba de salida: no se pudo apagar %s %s: %s", kind, port, exc)
+        s.executor.lock_cell("prueba de salida: no se confirmó apagada")
+        return False
 
 
 @router.post("/tool")

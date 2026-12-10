@@ -348,3 +348,37 @@ def test_calibration_warns_about_a_tilted_table_without_refusing_it(tmp_path):
             "La mesa está muy inclinada respecto a la base (27°): "
             "compruebe que el brazo alcance todos sus puntos con la herramienta hacia abajo."
         ]
+
+
+def test_output_test_pulses_the_output_and_leaves_it_off(tmp_path):
+    robot = SpyRobot()
+    with Client(create_app(tmp_path, lambda: robot)) as c:
+        r = c.post("/api/robot/output-test", json={"port": 1, "kind": "tool"})
+        assert r.status_code == 200 and r.json() == {"port": 1, "kind": "tool", "seen_on": True}
+        assert [w for w in robot.do_log if w[:2] == (1, "tool")][-2:] == [(1, "tool", 1), (1, "tool", 0)]
+        assert robot.tool_do == 0
+    # Registrada: el arranque y la parada la apagan aunque no sea la salida del láser.
+    assert '"do_kind": "tool"' in (tmp_path / "outputs.json").read_text()
+
+
+def test_output_test_rejects_out_of_range_ports(tmp_path):
+    with Client(create_app(tmp_path, lambda: SpyRobot())) as c:
+        assert c.post("/api/robot/output-test", json={"port": 2, "kind": "tool"}).status_code == 422
+        assert c.post("/api/robot/output-test", json={"port": 16, "kind": "ctrl"}).status_code == 422
+
+
+class StuckOnRobot(SpyRobot):
+    def set_do(self, port, kind, value):
+        if value == 0 and getattr(self, "stuck", False):
+            raise RobotError(-1, "sin respuesta")
+        super().set_do(port, kind, value)
+
+
+def test_output_test_locks_the_cell_when_the_output_cannot_be_turned_off(tmp_path):
+    robot = StuckOnRobot()
+    with Client(create_app(tmp_path, lambda: robot)) as c:
+        robot.stuck = True
+        r = c.post("/api/robot/output-test", json={"port": 0, "kind": "tool"})
+        assert r.status_code == 503 and "bloqueada" in r.json()["detail"]
+        assert c.get("/api/robot/status").json()["cell_locked"] is True
+        assert c.post("/api/robot/output-test", json={"port": 0, "kind": "tool"}).status_code == 409

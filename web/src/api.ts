@@ -8,6 +8,7 @@ import type {
   JobPlanDetail,
   JogResponse,
   LaserOutput,
+  OutputTestResult,
   SessionController,
   SessionInfo,
   StopResponse,
@@ -346,6 +347,10 @@ export const api = {
     },
     setLaserOutput(output: LaserOutput): Promise<RobotStatus> {
       return send('PUT', '/robot/laser-output', json(output))
+    },
+    // Enciende la salida medio segundo y la apaga. seen_on: la telemetría la vio encendida.
+    outputTest(output: LaserOutput): Promise<OutputTestResult> {
+      return send('POST', '/robot/output-test', json(output))
     },
     tool(toolRecipeId: string): Promise<RobotStatus> {
       return send('POST', '/robot/tool', json({ tool_recipe_id: toolRecipeId }))
