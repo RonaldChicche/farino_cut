@@ -5,7 +5,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from server.cell.table import base_to_table, table_to_base
+from server.cell.table import _mat_mul, _rot_deg, _rpy_deg, base_to_table, table_to_base
 from server.robot.port import DoKind, RobotError, RobotState
 
 Pose = list[float]
@@ -144,7 +144,9 @@ class FakeRobot:
                 return list(self._tcp)
             if frame == "table":
                 return self._table_tcp()
-        raise ValueError(f"marco desconocido: {frame!r} (usa base o table)")
+            if frame == "flange":
+                return _flange_from_tcp(self._tcp, self.tool_offset)
+        raise ValueError(f"marco desconocido: {frame!r} (usa base, table o flange)")
 
     def move_l(self, pose: list[float], vel_mm_s: float, blend_r: float) -> None:
         self._enqueue(_Order("line", None, self._base(pose), vel_mm_s))
@@ -195,7 +197,7 @@ class FakeRobot:
             self._advance()
             self._paused = False
 
-    def jog(self, axis: int, direction: int, speed: float) -> None:
+    def jog(self, axis: int, direction: int, speed: float, step: float = 20.0, restart: bool = False) -> None:
         with self._lock:
             self._require_connected()
             self._advance()
@@ -333,3 +335,11 @@ class FakeRobot:
         if self._current is not None:
             f = self._elapsed / self._duration if self._duration > 0 else 1.0
             self._tcp = [o + (e - o) * f for o, e in zip(self._origin, self._current.end)]
+
+
+def _flange_from_tcp(tcp: list[float], offset: list[float]) -> list[float]:
+    """Brida en la base: TCP compuesto con la inversa del offset de la herramienta."""
+    rt = _rot_deg(*offset[3:6])
+    rf = _mat_mul(_rot_deg(*tcp[3:6]), [[rt[j][i] for j in range(3)] for i in range(3)])
+    p = [tcp[i] - sum(rf[i][k] * offset[k] for k in range(3)) for i in range(3)]
+    return [*p, *_rpy_deg(rf)]

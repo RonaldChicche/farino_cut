@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, StrictInt, model_validator
 from server.api.jobs import send_frame
 from server.api.state import FRAME_UNSENT_WARNING, Services, StoreUnavailable, get_services, laser_api
 from server.recipes.models import DigitalOutput, check_port
-from server.robot.port import read_do
+from server.robot.port import JOG_DEFAULT_STEP, JOG_MAX_STEP_DEG, JOG_MAX_STEP_MM, read_do
 
 AXES = {"x": 0, "y": 1, "z": 2, "rx": 3, "ry": 4, "rz": 5}
 LASER_KINDS = {"ctrl": "ctrl_box", "tool": "tool"}
@@ -31,6 +31,14 @@ class JogIn(BaseModel):
     speed: float = Field(gt=0, le=100, allow_inf_nan=False)
     epoch: int | None = Field(default=None, ge=0)  # época recibida en la última respuesta de jog
     start: bool = False  # primera petición de una pulsación nueva (tras silencio, parada o caducidad)
+    # Paso: lo máximo que recorre una pulsación (mm en X/Y/Z, grados en Rx/Ry/Rz). Soltar para antes.
+    step: float = Field(default=JOG_DEFAULT_STEP, gt=0, le=JOG_MAX_STEP_MM, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def rotation_step_in_range(self) -> "JogIn":
+        if self.axis.startswith("r") and self.step > JOG_MAX_STEP_DEG:
+            raise ValueError(f"El paso de una rotación no puede pasar de {JOG_MAX_STEP_DEG:g}°.")
+        return self
 
 
 class ToolIn(BaseModel):
@@ -71,7 +79,7 @@ def status(s: Services = Depends(get_services)) -> dict:
 
 
 @router.get("/pose")
-def pose(frame: Literal["base", "table"] = "table", s: Services = Depends(get_services)) -> list[float]:
+def pose(frame: Literal["base", "table", "flange"] = "table", s: Services = Depends(get_services)) -> list[float]:
     return list(s.robot.pose(frame=frame))
 
 
@@ -81,7 +89,8 @@ def jog(body: JogIn, s: Services = Depends(get_services)):
         _refuse_if_busy(s, "Hay un trabajo activo: no se mueve el brazo a mano.")
         if s.executor.cell_status()["cell_locked"]:
             raise HTTPException(423, "La celda está bloqueada: confirme la salida antes de mover el brazo.")
-        refused = s.jog.renew(AXES[body.axis], body.direction, body.speed, epoch=body.epoch, start=body.start)
+        refused = s.jog.renew(AXES[body.axis], body.direction, body.speed, epoch=body.epoch, start=body.start,
+                              step=body.step)
         if refused is not None:
             return JSONResponse(status_code=409, content={"detail": {"code": refused, "message": JOG_MESSAGES[refused]}})
     return {"ok": True, "epoch": s.jog.epoch}
@@ -185,11 +194,21 @@ def set_tool(body: ToolIn, s: Services = Depends(get_services)) -> dict:
 def connect(s: Services = Depends(get_services)) -> dict:
     with s.ops_lock:
         _refuse_if_busy(s, "Hay un trabajo activo: no se reconecta el robot.")
+        s.jog.halt()
+        try:
+            state = s.robot.state()
+            if state.connected and s.freshness.is_stale(state):
+                # «Conectado» con telemetría congelada: la sesión no sirve, se abre otra.
+                s.robot.disconnect()
+        except Exception as exc:
+            log.warning("Sesión anterior del robot no se pudo cerrar; se abre otra igual: %s", exc)
         try:
             s.robot.connect()
         except Exception as exc:
             log.warning("No se pudo conectar al robot: %s", exc)
             raise HTTPException(503, CONNECT_FAILED) from exc
+        # Sesión nueva: lo que quedó en la vieja (un corte de cable) se para y las salidas se confirman en 0.
+        s.executor.halt_all(s.halt_tools(), reason="reconexión del robot", empty_ok=True)
         # El adaptador guarda el marco y la herramienta solo en memoria: se vuelven a enviar.
         table = s.table.get()
         if table.points is not None:

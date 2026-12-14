@@ -3,12 +3,11 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { ConfirmButton } from '@/components/ConfirmButton'
 import { api, errorMessage } from '@/api'
-import { JogPad } from '@/components/table/JogPad'
+import { OpenJogButton } from '@/components/table/JogPanel'
 import { calibrationErrors, capturedForSelection } from '@/components/table/table-rules'
 import { useTcpPose } from '@/components/table/useTcpPose'
 import { useAppStore } from '@/store'
 import { ROBOT_FRESH_MS } from '@/lib/laser'
-import { useNowMs } from '@/lib/useNowMs'
 import type { TableConfig, Vec6 } from '@/types'
 
 const POINT_LABELS = ['P1 · origen', 'P2 · sobre el eje X', 'P3 · en el plano XY'] as const
@@ -33,13 +32,7 @@ export function CalibrationWizard({ table, blockedReason, captured: capturedProp
   const jogging = useAppStore((s) => s.jogging)
   const applyTool = useAppStore((s) => s.applyTool)
   const calibrateTable = useAppStore((s) => s.calibrateTable)
-  const link = useAppStore((s) => s.link)
-  const now = useNowMs(1000)
   const { pose, error: poseError } = useTcpPose(connected)
-  const telemetryFresh = robotAt !== null && now - robotAt <= ROBOT_FRESH_MS
-  // El jog necesita enlace y telemetría nueva: sin ellas no se ve qué hace el brazo.
-  const jogReason =
-    link !== 'open' ? 'Sin conexión con el servidor: no se mueve el brazo.' : !telemetryFresh ? 'Estado del robot antiguo: no se mueve el brazo hasta tener una lectura nueva.' : null
 
   // Los puntos capturados son de una herramienta: si cambia la activa, se descartan.
   const lastActiveTool = useRef(activeToolRecipeId)
@@ -229,7 +222,10 @@ export function CalibrationWizard({ table, blockedReason, captured: capturedProp
 
       <section className="flex flex-col gap-3" aria-labelledby="cal-step-2">
         <h3 id="cal-step-2" className="text-base font-semibold">2. Mover el brazo</h3>
-        <JogPad disabled={blockedReason !== null || jogReason !== null} disabledReason={blockedReason === null ? jogReason : null} />
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+          <OpenJogButton className="self-start" />
+          <p className="text-sm text-muted-foreground">El jog se abre en un panel lateral y se queda a mano mientras captura.</p>
+        </div>
       </section>
 
       <section className="flex flex-col gap-4" aria-labelledby="cal-step-3">

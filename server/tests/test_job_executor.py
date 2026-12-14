@@ -368,7 +368,7 @@ from types import SimpleNamespace
 def _pkg():
     return SimpleNamespace(year=2026, mouth=11, day=13, hour=12, minute=0, second=0, millisecond=0,
         safety_stop0_state=0, safety_stop1_state=0, motion_done=1, EmergencyStop=0,
-        tl_cur_pos=[0.0] * 6, mc_queue_len=0, cl_dgt_output_h=0, cl_dgt_output_l=0,
+        tl_cur_pos=[0.0] * 6, flange_cur_pos=[0.0] * 6, mc_queue_len=0, cl_dgt_output_h=0, cl_dgt_output_l=0,
         tl_dgt_output_l=0, frame_cnt=0, robot_state=1, main_code=0, sub_code=0,
         collisionState=0, rbtEnableState=1, tool=0, user=0)
 
@@ -377,11 +377,12 @@ class RPC:
     created = 0
     closed = 0
     moves = 0
+    last_move_kw = None
     stops = 0
     hang = 0.0
     init_delay = 0.0
     resume_runs = False
-    last_move = None
+    last_move_kw = None
     do_calls = []
     jogs = []
     jog_stops = 0
@@ -397,6 +398,7 @@ class RPC:
         self.robot_state_pkg = _pkg()
     def MoveL(self, desc, tool, user, **kwargs):
         RPC.moves += 1
+        RPC.last_move_kw = kwargs
         RPC.last_move = (list(desc), user)
         time.sleep(RPC.hang)
         return 0
@@ -507,14 +509,22 @@ def test_resume_after_an_idle_pause_accepts_a_new_packet_that_is_not_paused(sdk)
     robot.resume()
 
 
-def test_jog_is_in_base_frame_with_small_steps_and_stop_is_idempotent(sdk):
+def test_jog_is_in_base_frame_with_the_default_step_and_stop_is_idempotent(sdk):
     robot, rpc = sdk
     robot.jog(0, 1, 40.0)
     robot.jog(4, -1, 40.0)  # otro eje: para el anterior antes
-    assert rpc.jogs == [(2, 1, 1, 5.0, 40.0), (2, 5, 0, 5.0, 40.0)]
+    assert rpc.jogs == [(2, 1, 1, 20.0, 40.0), (2, 5, 0, 20.0, 40.0)]
     robot.jog_stop()
     robot.jog_stop()
     assert rpc.jog_stops == 3
+
+
+def test_flange_pose_comes_straight_from_the_state_packet(sdk):
+    robot, rpc = sdk
+    robot._rpc.robot_state_pkg.flange_cur_pos = [1.0, 2.0, 3.0, 180.0, 0.0, 45.0]
+    assert robot.pose("flange") == [1.0, 2.0, 3.0, 180.0, 0.0, 45.0]
+    with pytest.raises(ValueError):
+        robot.pose("tool")
 
 
 def test_pose_base_is_raw_and_table_uses_the_saved_frame(sdk):
@@ -680,6 +690,21 @@ def test_watchdog_does_not_fire_on_slow_cut_or_delayed_telemetry(monkeypatch, fe
         clock.now += dt
 
 
+def test_watchdog_does_not_fire_while_the_robot_turns_a_sharp_corner(monkeypatch):
+    # Robot real (12 dic 2026): a 5 mm/s frena casi a cero en la esquina y avanza < 0,5 mm en más de 0,3 s.
+    ex = Executor(FakeRobot(), poll_s=0.01)
+    clock = _FakeClock()
+    monkeypatch.setattr(executor_mod, "time", clock)
+    job = _cutting_job(5.0)
+    x, frame, dt = 0.0, 0, 0.01
+    while clock.now < 3.0:
+        corner = 1.0 <= clock.now < 1.7  # 0,7 s casi parado en la esquina
+        x += (0.2 if corner else 5.0) * dt
+        frame += 1
+        ex._watch(job, _watch_state(x, frame))  # lanza _Abort si falla
+        clock.now += dt
+
+
 def test_watchdog_still_fires_when_a_slow_cut_stalls(monkeypatch):
     ex = Executor(FakeRobot(), poll_s=0.01)
     clock = _FakeClock()
@@ -802,20 +827,71 @@ def test_resume_accepts_a_new_running_packet(sdk):
     assert robot._rpc.robot_state_pkg.robot_state == 2
 
 
-def test_stop_path_never_closes_the_rpc_while_the_sdk_is_busy(sdk):
+def test_reconnect_works_while_a_call_is_stuck_in_the_sdk(sdk):
+    """Cable cortado: una orden queda colgada en el SDK. Reconectar abre otra sesión sin esperarla."""
     robot, rpc = sdk
     robot.set_wobj(0, TableFrame(rotation=[[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]], pose=[0.0] * 6))
-    rpc.hang = 1.0  # MoveL ocupa el SDK más que el plazo de parada (0,5 s)
+    rpc.hang = 2.0  # la orden sigue dentro del SDK mucho después de su plazo
     with pytest.raises(RobotError):
         robot.move_l([0.0] * 6, 10.0, 0.0)
-    with pytest.raises(RobotError):
-        robot.stop()
-    with pytest.raises(RobotError):
-        robot.connect()  # no debe encolar CloseRPC delante de las órdenes de parada
-    _quiet(robot.set_do, 0, "ctrl_box", 0)  # queda en cola: debe ejecutarse al liberarse el SDK
-    wait_for(lambda: not robot._sdk_lock.locked(), 3)
-    time.sleep(0.3)  # las órdenes de parada encoladas se ejecutan al liberarse el SDK
-    assert rpc.closed == 0 and (0, 0, 1) in rpc.do_calls
+    assert robot._sdk_lock.locked()
+    old = robot._rpc
+    robot.connect()  # antes: «SDK ocupado: no se cierra ni reconecta el RPC»
+    assert rpc.created == 2 and robot._rpc is not old
+    assert old.closeRPC_state is True and old.reconnect_flag is False  # la sesión vieja quedó anulada
+    assert not robot._sdk_lock.locked() and robot._failed is False
+    rpc.hang = 0.0
+    robot.stop()
+    robot.set_do(1, "ctrl_box", 0)  # la sesión nueva responde enseguida
+    assert (1, 0, 1) in rpc.do_calls
+
+
+def test_guarded_proxy_drops_stale_orders_and_keeps_retrying_stops():
+    from server.robot.fairino import _CallDropped, _GuardedProxy, _Call, _tls
+
+    wanted = {"ok": True}
+    proxy = _GuardedProxy("http://127.0.0.1:9", 0.2, lambda: wanted["ok"])
+    sent = []
+    proxy._inner = type("Inner", (), {"__getattr__": lambda self, n: (lambda *a: sent.append(n) or 0)})()
+    assert proxy.MoveL([0] * 6) == 0
+    wanted["ok"] = False  # orden expirada o anterior a una parada
+    with pytest.raises(_CallDropped):
+        proxy.MoveL([0] * 6)
+    proxy.kill()  # sesión abandonada: nada más sale, ni siquiera una parada
+    wanted["ok"] = True
+    with pytest.raises(_CallDropped):
+        proxy.StopMotion()
+    assert sent == ["MoveL"]
+    assert not issubclass(_CallDropped, OSError)  # el bucle del SDK solo reintenta socket.error
+    _tls.call = None
+
+
+def test_call_wanted_keeps_safe_calls_and_drops_stale_unsafe_ones(sdk):
+    from server.robot.fairino import _Call, _tls
+
+    robot, _ = sdk
+    _tls.call = _Call(safe=False, gen=robot._gen)
+    assert robot._call_wanted()
+    robot.stop()  # sube la generación de paradas
+    assert not robot._call_wanted()
+    _tls.call = _Call(safe=True, gen=0)
+    assert robot._call_wanted()
+    _tls.call = None
+
+
+def test_abandoned_sdk_session_stops_its_state_thread_and_reconnect_loop():
+    import threading as th
+    from types import SimpleNamespace
+
+    from server.robot.fairino import _abandon_rpc
+
+    closed = []
+    rpc = SimpleNamespace(closeRPC_state=False, robot_realstate_exit=False, reconnect_flag=True,
+                          stop_event=th.Event(), sock_cli_state=SimpleNamespace(close=lambda: closed.append(1)),
+                          connect_to_robot=lambda: False)
+    _abandon_rpc(rpc)
+    assert rpc.closeRPC_state and rpc.robot_realstate_exit and rpc.stop_event.is_set()
+    assert rpc.reconnect_flag is False and rpc.connect_to_robot() is True and closed == [1]
 
 
 def test_estop_during_resume_never_leaves_the_output_on(monkeypatch):
@@ -964,11 +1040,37 @@ def test_set_tool_returns_once_the_controller_reports_it(sdk, monkeypatch, delay
 
 def test_jog_renewal_keeps_going_and_a_new_jog_stops_the_previous_one(sdk):
     robot, rpc = sdk
-    robot.jog(0, 1, 40.0)
-    robot.jog(0, 1, 40.0)  # renovación: sin parada
-    assert rpc.jog_stops == 0 and len(rpc.jogs) == 2
+    robot.jog(0, 1, 40.0, restart=True)
+    robot.jog(0, 1, 40.0)  # renovación: ni parada ni orden nueva (replanificar movía el brazo a pasitos)
+    assert rpc.jog_stops == 0 and len(rpc.jogs) == 1
     robot.jog(0, -1, 40.0)  # mismo eje, otro sentido
-    assert rpc.jog_stops == 1 and len(rpc.jogs) == 3
+    assert rpc.jog_stops == 1 and len(rpc.jogs) == 2
+
+
+def test_the_step_is_the_jog_distance_and_a_change_sends_a_new_order(sdk):
+    robot, rpc = sdk
+    robot.jog(2, -1, 10.0, step=2.5, restart=True)
+    assert rpc.jogs == [(2, 3, 0, 2.5, 10.0)]
+    robot.jog(2, -1, 10.0, step=2.5)
+    assert len(rpc.jogs) == 1
+    robot.jog(2, -1, 15.0, step=2.5)  # otra velocidad
+    robot.jog(2, -1, 15.0, step=50.0)  # otro paso
+    assert [j[3:] for j in rpc.jogs] == [(2.5, 10.0), (2.5, 15.0), (50.0, 15.0)]
+
+
+def test_a_new_press_always_sends_its_order_even_on_the_same_axis(sdk):
+    robot, rpc = sdk
+    robot.jog(0, 1, 40.0, step=5.0, restart=True)
+    robot.jog(0, 1, 40.0, step=5.0, restart=True)  # pulsación nueva sin parada en medio: para y vuelve a mandar
+    assert len(rpc.jogs) == 2 and rpc.jog_stops == 1
+
+
+def test_a_jog_after_a_stop_always_sends_a_new_order(sdk):
+    robot, rpc = sdk
+    robot.jog(0, 1, 40.0)
+    robot.jog_stop()
+    robot.jog(0, 1, 40.0)
+    assert len(rpc.jogs) == 2
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
@@ -993,3 +1095,34 @@ def test_unexpected_failure_reason_is_spanish_and_hides_the_raw_error(monkeypatc
     ex.start("j1", config())
     reason = ex.wait("j1", 5)["reason"]
     assert reason.startswith("Fallo inesperado") and "detalle interno" not in reason
+
+
+def test_motion_speed_goes_as_a_percentage_of_the_robot_max_speed(sdk):
+    # El FR10 real rechazó el modo físico (mm/s) con el error 182: se manda porcentaje sobre 1000 mm/s.
+    robot, rpc = sdk
+    robot.set_wobj(0, TableFrame(rotation=[[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]], pose=[0.0] * 6))
+    robot.move_l([0.0] * 6, 20.0, 0.0)
+    assert rpc.last_move_kw["vel"] == pytest.approx(2.0)
+    assert "velAccParamMode" not in rpc.last_move_kw
+    robot.move_l([0.0] * 6, 0.01, 0.0)
+    assert rpc.last_move_kw["vel"] == pytest.approx(0.01)  # nunca 0: el robot no se movería
+    robot.move_l([0.0] * 6, 5000.0, 0.0)
+    assert rpc.last_move_kw["vel"] == 100.0
+
+
+@pytest.mark.parametrize(("dry_run", "cut_z", "lift_z"), [(True, 15.0, 30.0), (False, -5.0, 10.0)])
+def test_dry_run_flies_the_same_path_in_the_air(monkeypatch, dry_run, cut_z, lift_z):
+    # Sin láser nunca se baja a la mesa (raspa la herramienta): misma ruta con todas las alturas +20 mm.
+    robot, ex, _ = make()
+    real_move = robot.move_l
+    zs: list[float] = []
+
+    def spy(pose, *a, **k):
+        zs.append(pose[2])
+        return real_move(pose, *a, **k)
+
+    monkeypatch.setattr(robot, "move_l", spy)
+    ex.start("j1", config(dry_run=dry_run))
+    assert ex.wait("j1", 10)["state"] == "done"
+    # travel (z inicial), plunge, 4 líneas, lift
+    assert zs[1:6] == [cut_z] * 5 and zs[-1] == lift_z

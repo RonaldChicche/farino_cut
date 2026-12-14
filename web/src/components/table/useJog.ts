@@ -10,7 +10,8 @@ export const JOG_EXPIRED_NOTICE = 'Suelte y vuelva a pulsar.'
 
 // Jog de mantener pulsado. Cada parada (soltar, salir, perder la ventana, Stop de la celda) manda jogStop.
 // En modo solo vista no arranca nada y corta el que estuviera en marcha; el Stop sigue enviándose siempre.
-export function useJog(speed: number) {
+// `stepFor(axis)`: paso de la pulsación (mm para X/Y/Z, grados para Rx/Ry/Rz).
+export function useJog(speed: number, stepFor: (axis: JogAxis) => number) {
   const timer = useRef<number | null>(null)
   const held = useRef(false)
   const inFlight = useRef(false)
@@ -19,6 +20,7 @@ export function useJog(speed: number) {
   // Epoch del arranque actual; las renovaciones lo envían para que el servidor rechace las viejas.
   const epoch = useRef<number | null>(null)
   const speedRef = useRef(speed)
+  const stepForRef = useRef(stepFor)
   const [error, setError] = useState<string | null>(null)
   // Aviso breve (no alarma): el servidor cortó el jog por una parada o porque caducó.
   const [notice, setNotice] = useState<string | null>(null)
@@ -28,7 +30,8 @@ export function useJog(speed: number) {
 
   useEffect(() => {
     speedRef.current = speed
-  }, [speed])
+    stepForRef.current = stepFor
+  }, [speed, stepFor])
 
   const stop = useCallback(() => {
     if (timer.current !== null) {
@@ -55,13 +58,15 @@ export function useJog(speed: number) {
       const gen = generation.current
       // Solo la primera petición de la pulsación lleva `start`; las renovaciones van con el epoch.
       let firstRequest = true
+      // El paso se fija al pulsar: cambiarlo a media pulsación no reenvía la orden.
+      const step = stepForRef.current(axis)
       const renew = () => {
         if (inFlight.current || !held.current) return
         inFlight.current = true
         const startNow = firstRequest
         firstRequest = false
         api.robot
-          .jog(axis, direction, speedRef.current, { start: startNow, epoch: epoch.current ?? undefined })
+          .jog(axis, direction, speedRef.current, { start: startNow, epoch: epoch.current ?? undefined, step })
           .then((response) => {
             // Soltado mientras la renovación volaba: el brazo pudo arrancar, así que se para de nuevo.
             if (!held.current) {

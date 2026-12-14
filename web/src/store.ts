@@ -133,6 +133,9 @@ export interface AppState {
   // Hay un jog de mantener pulsado en curso (lo marca useJog).
   jogging: boolean
   setJogging: (jogging: boolean) => void
+  // Panel lateral de jog de Mesa (uno solo para las dos calibraciones).
+  jogPanelOpen: boolean
+  setJogPanelOpen: (open: boolean) => void
   // Salida única del láser configurada en el servidor; null si no hay.
   laserOutput: LaserOutput | null
   loadLaserOutput: () => Promise<void>
@@ -412,6 +415,8 @@ export const useAppStore = create<AppState>()((set, get) => {
     jogStopSignal: 0,
     jogging: false,
     setJogging: (jogging) => set({ jogging }),
+    jogPanelOpen: false,
+    setJogPanelOpen: (jogPanelOpen) => set({ jogPanelOpen }),
     laserOutput: null,
     loadLaserOutput: async () => {
       try {
@@ -638,6 +643,8 @@ export const useAppStore = create<AppState>()((set, get) => {
       if (id) await api.recipes.tools.update(id, recipe)
       else await api.recipes.tools.create(recipe)
       await get().loadRecipes()
+      // Un offset nuevo en la herramienta activa la desactiva en el servidor: el estado lo refleja ya.
+      if (id) await get().refreshRobot().catch(() => undefined)
     },
 
     deleteToolRecipe: async (id) => {

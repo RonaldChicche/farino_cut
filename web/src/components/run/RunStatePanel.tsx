@@ -159,7 +159,7 @@ function LaserIndicator({
         <PowerOff className="size-6 shrink-0" />
         <p className="text-lg font-semibold">Láser apagado</p>
       </div>
-      {dryRun && <p className="text-sm text-muted-foreground">Simulación: el láser no se enciende.</p>}
+      {dryRun && <p className="text-sm text-muted-foreground">Simulación: el láser no se enciende y el recorrido va 20 mm más alto, en el aire.</p>}
       {outputUnconfirmed && (
         <p className="text-sm font-semibold text-destructive">
           La telemetría marca apagado, pero el ejecutor no confirmó la salida. Compruébelo a mano.

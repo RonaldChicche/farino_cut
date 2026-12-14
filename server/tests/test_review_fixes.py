@@ -64,7 +64,7 @@ def test_jog_expired_by_silence_is_not_cancelled(tmp_path):
 
 def test_jog_stop_after_silence_still_reports_cancelled():
     class R:
-        def jog(self, *a): pass
+        def jog(self, *a, **k): pass
         def jog_stop(self): pass
     j = JogDeadman(R(), timeout_s=0.05)
     assert j.renew(0, 1, 5, start=True) is None

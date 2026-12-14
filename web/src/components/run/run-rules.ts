@@ -183,7 +183,7 @@ function blockerOf(f: RunFacts): Blocker | null {
   return null
 }
 
-// «Cortar» solo después de una simulación completa del mismo plan.
+// «Cortar» una vez por plan; «Reproducir sin láser» antes es opcional.
 export function runGate(f: RunFacts): RunGate {
   const blocker = blockerOf(f)
   const blockerText = blocker?.text ?? null
@@ -195,9 +195,8 @@ export function runGate(f: RunFacts): RunGate {
 
   let cutHint = blockerText
   if (!blocker) {
+    // La simulación va en el aire y es opcional (12 dic 2026): se puede cortar de frente.
     if (f.realStarted) cutHint = `Este plan ya se cortó. ${replan}`
-    else if (!f.dryStarted) cutHint = 'Primero reproduzca sin láser y espere a que termine.'
-    else if (!f.dryDone) cutHint = `La simulación no terminó bien. ${replan}`
   }
   return {
     canSimulate: simulateHint === null,

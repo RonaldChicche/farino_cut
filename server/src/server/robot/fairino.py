@@ -1,15 +1,18 @@
-"""Adaptador del SDK FAIRINO. Borrador: no está probado en el robot real.
+"""Adaptador del SDK FAIRINO. Conecta con el FR10 real (12 dic 2026); el movimiento aún no se ha medido.
 
 Las poses llegan en el marco de la mesa: se convierten a la base con el marco de set_wobj y se envían con user=0.
 Una sola conexión RPC, serializada con un candado (el ServerProxy no es seguro entre hilos).
-Si el SDK se queda atrapado en su bucle de reintentos, el stop puede no llegar: la protección real es el vigilante de hardware.
+Si el SDK se queda atrapado (cable cortado), reconectar abandona la sesión vieja y abre otra; mientras tanto el stop
+puede no llegar: la protección real es el vigilante de hardware.
 """
 
 import logging
+import math
 import os
 import sys
 import threading
 import time
+import xmlrpc.client
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -18,19 +21,20 @@ from datetime import datetime
 from typing import Any
 
 from server.cell.table import TableFrame, base_to_table, table_pose_to_base
-from server.robot.port import DoKind, RobotError, RobotState
+from server.robot.port import JOG_DEFAULT_STEP, DoKind, RobotError, RobotState
 
 log = logging.getLogger(__name__)
 
 CALL_TIMEOUT_S = 5.0
 SAFE_TIMEOUT_S = 0.5  # canal de parada: espera corta aunque el SDK esté ocupado
 CONNECT_TIMEOUT_S = 10.0  # la construcción del RPC del SDK tarda ~1 s
+RPC_SOCKET_TIMEOUT_S = 3.0  # cada intento XML-RPC; el SDK quita el timeout tras conectar y reintenta sin fin
 PAUSE_CONFIRM_S = 1.0
 RESUME_CONFIRM_S = 1.0
 TOOL_CONFIRM_S = 1.0
-ACC_MM_S2 = 200.0  # no medido en el FR10
+DEFAULT_TRANS_VEL_MM_S = 1000.0  # velocidad cartesiana al 100 %: el FR10 real informa 1000 (GetDefaultTransVel)
+MIN_VEL_PERCENT = 0.01
 OVL_PERCENT = 100.0
-JOG_MAX_DIS = 5.0  # mm o grados por orden de jog (la API renueva la orden cada ~100 ms)
 JOG_REF_BASE = 2  # StartJOG: 0 articulaciones, 2 base; nb 1..6 = x, y, z, rx, ry, rz
 JOG_ACC_PERCENT = 100.0
 ROBOT_STATE_STOPPED = 1
@@ -54,6 +58,86 @@ class _Call:
     abandoned: threading.Event = field(default_factory=threading.Event)
 
 
+_tls = threading.local()  # la llamada que ejecuta este hilo, para que el proxy decida si reenviarla
+
+
+class _CallDropped(Exception):
+    """No es socket.error: corta el bucle de reintentos sin fin del SDK."""
+
+
+class _TimeoutTransport(xmlrpc.client.Transport):
+    def __init__(self, timeout: float) -> None:
+        super().__init__()
+        self._timeout = timeout
+
+    def make_connection(self, host: Any) -> Any:
+        conn = super().make_connection(host)
+        conn.timeout = self._timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(self._timeout)
+        return conn
+
+
+class _GuardedProxy:
+    """Sustituye al ServerProxy del SDK: timeout por intento y descarte de órdenes que ya no se quieren.
+
+    Los métodos del SDK reintentan `self.robot.X()` sin fin ante socket.error. Cada reintento pasa por aquí:
+    una orden no segura expirada o anterior a una parada se descarta, así no se ejecuta tarde cuando vuelve
+    la red. Las paradas siguen reintentando. `kill()` anula la sesión entera (al reconectar).
+    """
+
+    def __init__(self, link: str, timeout: float, wanted: Callable[[], bool]) -> None:
+        self._inner = xmlrpc.client.ServerProxy(link, transport=_TimeoutTransport(timeout))
+        self._wanted = wanted
+        self._dead = False
+
+    def kill(self) -> None:
+        self._dead = True
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if self._dead:
+                raise _CallDropped(f"{name}: sesión del SDK abandonada")
+            if not self._wanted():
+                raise _CallDropped(f"{name}: orden expirada o anterior a una parada")
+            return getattr(self._inner, name)(*args, **kwargs)
+
+        return call
+
+
+def _abandon_rpc(rpc: Any) -> None:
+    """Anula una sesión del SDK sin esperar su candado: sus hilos terminan y no reenvían nada.
+
+    El hilo de estado del SDK reconecta hasta ~33 min y las órdenes esperan a que termine: se le
+    hace creer que reconectó para que salga, y se cierra su socket.
+    """
+    proxy = getattr(rpc, "robot", None)
+    if isinstance(proxy, _GuardedProxy):
+        proxy.kill()
+    for name, value in (("closeRPC_state", True), ("robot_realstate_exit", True)):
+        try:
+            setattr(rpc, name, value)
+        except Exception:
+            pass
+    try:
+        rpc.connect_to_robot = lambda: True
+        rpc.reconnect_flag = False
+    except Exception:
+        pass
+    event = getattr(rpc, "stop_event", None)
+    if event is not None:
+        event.set()
+    sock = getattr(rpc, "sock_cli_state", None)
+    if sock is not None:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
 class FairinoRobot:
     def __init__(self, ip: str = "192.168.58.2") -> None:
         self._ip = ip
@@ -72,7 +156,10 @@ class FairinoRobot:
         self._tool_id = 0
         self._frame: TableFrame | None = None
         self._tool_outs: frozenset[tuple[int, DoKind]] = frozenset()  # salidas escritas: tool_on si alguna está en 1
+        self._max_trans_vel = DEFAULT_TRANS_VEL_MM_S
         self._jog_key: tuple[int, int] | None = None  # (eje, sentido) del jog activo
+        self._jog_speed: float | None = None
+        self._jog_step: float | None = None
         self._moving_at_pause = True  # sin pausa previa se exige RUNNING al reanudar
 
     def connect(self) -> None:
@@ -96,9 +183,22 @@ class FairinoRobot:
             self._failed = True
             future.add_done_callback(_close_late_rpc)
             raise RobotError(ERR_TIMEOUT, "timeout al crear el RPC del SDK") from e
+        if getattr(self._rpc, "robot", None) is not None:
+            # El SDK deja el ServerProxy sin timeout y reintenta sin fin: se cambia por uno vigilado.
+            self._rpc.robot = _GuardedProxy(f"http://{self._ip}:20003", RPC_SOCKET_TIMEOUT_S, self._call_wanted)
         self._failed = False
         epoch = self._epoch(self._rpc.robot_state_pkg)
         self._clock_offset = None if epoch is None else time.time() - epoch
+        self._max_trans_vel = self._read_max_trans_vel()
+
+    def _read_max_trans_vel(self) -> float:
+        """Velocidad cartesiana al 100 % (mm/s) según el robot; si no responde, la del FR10 medida."""
+        try:
+            value = float(self._cmd("GetDefaultTransVel"))
+        except Exception:
+            log.warning("No se pudo leer la velocidad máxima del robot: se usa %.0f mm/s", DEFAULT_TRANS_VEL_MM_S)
+            return DEFAULT_TRANS_VEL_MM_S
+        return value if math.isfinite(value) and value > 0 else DEFAULT_TRANS_VEL_MM_S
 
     def disconnect(self) -> None:
         self._teardown()
@@ -139,31 +239,40 @@ class FairinoRobot:
         )
 
     def pose(self, frame: str = "table") -> list[float]:
-        """TCP en el marco pedido: «base» sin convertir (calibración) o «table» con el marco guardado."""
+        """TCP en el marco pedido: «base» sin convertir (calibración), «table» con el marco guardado,
+        o «flange»: la brida en la base, sin herramienta (calibración del TCP)."""
         if self._link_down():
             raise RobotError(ERR_NOT_CONNECTED, "sin conexión")
-        if frame not in ("base", "table"):
-            raise ValueError(f"marco desconocido: {frame!r} (usa base o table)")
+        if frame not in ("base", "table", "flange"):
+            raise ValueError(f"marco desconocido: {frame!r} (usa base, table o flange)")
         pkg = self._pkg()
         if pkg is None:
             raise RobotError(ERR_NOT_CONNECTED, "sin paquete de estado")
+        if frame == "flange":
+            return [float(v) for v in pkg.flange_cur_pos]
         base_tcp = list(pkg.tl_cur_pos)
         return base_tcp if frame == "base" else self._to_table_tcp(base_tcp)
 
+    # Velocidad en porcentaje (modo por defecto del SDK). El modo físico (velAccParamMode=1, mm/s) lo
+    # rechazó el FR10 real con el error 182 «velocidad física por encima del límite» incluso a 20 mm/s
+    # (12 dic 2026). El porcentaje es sobre la velocidad cartesiana máxima del robot (GetDefaultTransVel).
+    def _vel_percent(self, vel_mm_s: float) -> float:
+        return round(min(100.0, max(MIN_VEL_PERCENT, vel_mm_s / self._max_trans_vel * 100.0)), 3)
+
     def move_l(self, pose: list[float], vel_mm_s: float, blend_r: float) -> None:
         self._motion("MoveL", self._to_base(pose), self._tool_id, 0,
-                     vel=vel_mm_s, acc=ACC_MM_S2, ovl=OVL_PERCENT, blendR=self._blend(blend_r), velAccParamMode=1)
+                     vel=self._vel_percent(vel_mm_s), ovl=OVL_PERCENT, blendR=self._blend(blend_r))
 
     def move_c(self, via: list[float], to: list[float], vel_mm_s: float, blend_r: float) -> None:
+        vel = self._vel_percent(vel_mm_s)
         self._motion("MoveC", self._to_base(via), self._tool_id, 0, self._to_base(to), self._tool_id, 0,
-                     vel_p=vel_mm_s, acc_p=ACC_MM_S2, vel_t=vel_mm_s, acc_t=ACC_MM_S2,
-                     ovl=OVL_PERCENT, blendR=self._blend(blend_r), velAccParamMode=1)
+                     vel_p=vel, vel_t=vel, ovl=OVL_PERCENT, blendR=self._blend(blend_r))
 
     def circle(self, via: list[float], to: list[float], vel_mm_s: float) -> None:
         # blendR=0: con -1 el SDK bloquea hasta llegar.
+        vel = self._vel_percent(vel_mm_s)
         self._motion("Circle", self._to_base(via), self._tool_id, 0, self._to_base(to), self._tool_id, 0,
-                     vel_p=vel_mm_s, acc_p=ACC_MM_S2, vel_t=vel_mm_s, acc_t=ACC_MM_S2,
-                     ovl=OVL_PERCENT, blendR=0.0, velAccParamMode=1)
+                     vel_p=vel, vel_t=vel, ovl=OVL_PERCENT, blendR=0.0)
 
     def set_do(self, port: int, kind: DoKind, value: int) -> None:
         name = "SetToolDO" if kind == "tool" else "SetDO"
@@ -199,18 +308,25 @@ class FairinoRobot:
             time.sleep(0.02)
         raise RobotError(ERR_RESUME, "reanudación no confirmada por el estado del robot")
 
-    def jog(self, axis: int, direction: int, speed: float) -> None:
+    def jog(self, axis: int, direction: int, speed: float, step: float = JOG_DEFAULT_STEP,
+            restart: bool = False) -> None:
         # Base (ref=2); axis 0..5 = x, y, z, rx, ry, rz; dir 0 negativo, 1 positivo; vel en porcentaje.
+        # Un StartJOG por pulsación, con el paso como distancia máxima: el robot lo recorre seguido y para.
+        # Reenviarlo en cada renovación (cada 100 ms) lo replanificaba desde parado: se movía a pasitos.
+        # Las renovaciones solo mantienen vivo al hombre muerto, que para el brazo al soltar.
         key = (axis, 1 if direction >= 0 else -1)
-        if self._jog_key is not None and self._jog_key != key:
+        order = (key, speed, step)
+        if not restart and self._jog_key is not None and order == (self._jog_key, self._jog_speed, self._jog_step):
+            return
+        if self._jog_key is not None:
             self.jog_stop()  # un StartJOG nuevo sin parar el anterior puede comportarse mal en el robot real
-        self._jog_key = key
-        self._cmd("StartJOG", JOG_REF_BASE, axis + 1, 0 if direction < 0 else 1, JOG_MAX_DIS,
+        self._jog_key, self._jog_speed, self._jog_step = order
+        self._cmd("StartJOG", JOG_REF_BASE, axis + 1, 0 if direction < 0 else 1, step,
                   vel=speed, acc=JOG_ACC_PERCENT)
 
     def jog_stop(self) -> None:
+        self._jog_key = None  # aunque la parada falle, la próxima pulsación manda su StartJOG
         self._cmd("ImmStopJOG", _safe=True)
-        self._jog_key = None
 
     def set_tool(self, tool_id: int, offset: list[float]) -> None:
         self._tool_id = tool_id  # antes del comando: un movimiento entre medias falla por marco (cerrado)
@@ -239,17 +355,39 @@ class FairinoRobot:
         return not getattr(rpc, "is_conect", True) or getattr(rpc, "reconnect_flag", False)
 
     def _teardown(self) -> None:
-        if self._rpc is None:
+        """Cierra la sesión. Si una orden quedó colgada (cable cortado), la abandona y crea candado e hilos nuevos.
+
+        Reconectar tiene que funcionar siempre: la sesión vieja queda anulada (no reenvía nada) y la API
+        manda la parada en la sesión nueva.
+        """
+        rpc = self._rpc
+        if rpc is None:
             return
-        if self._sdk_lock.locked():
-            # CloseRPC quedaría delante de las órdenes de parada encoladas: con el SDK ocupado no se cierra.
-            raise RobotError(ERR_NOT_CONNECTED, "SDK ocupado: no se cierra ni reconecta el RPC")
-        try:
-            self._call(self._rpc.CloseRPC, safe=True)
-        except RobotError as e:
-            raise RobotError(ERR_NOT_CONNECTED, "RPC anterior sigue activo: no se crea otro") from e
         self._rpc = None
+        with self._gen_lock:
+            self._gen += 1  # las órdenes no seguras aún en cola ya no se ejecutan
+        if self._sdk_lock.locked():
+            log.warning("SDK ocupado por una orden colgada: se abandona la sesión y se abre otra")
+            old = (self._pool, self._safe_pool)
+            self._sdk_lock = threading.Lock()
+            self._pool = ThreadPoolExecutor(max_workers=2)
+            self._safe_pool = ThreadPoolExecutor(max_workers=1)
+            for pool in old:
+                pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            try:
+                rpc.CloseRPC()
+            except Exception as e:
+                log.warning("CloseRPC falló; la sesión se abandona igual: %s", e)
+        _abandon_rpc(rpc)
         self._failed = False
+        self._jog_key = None
+
+    def _call_wanted(self) -> bool:
+        call = getattr(_tls, "call", None)
+        if call is None or call.safe:
+            return True
+        return not call.abandoned.is_set() and call.gen == self._gen
 
     def _robot_state(self) -> int:
         pkg = self._rpc.robot_state_pkg
@@ -341,11 +479,19 @@ class FairinoRobot:
                 self._gen += 1
             call = _Call(safe=safe, gen=self._gen)
 
+        lock = self._sdk_lock
+
         def locked() -> Any:
-            with self._sdk_lock:
+            with lock:
                 if not call.safe and (call.abandoned.is_set() or call.gen != self._gen):
                     raise RobotError(ERR_ABANDONED, f"{name} descartada: expirada o anterior a una parada")
-                return fn(*args, **kwargs)
+                _tls.call = call
+                try:
+                    return fn(*args, **kwargs)
+                except _CallDropped as e:
+                    raise RobotError(ERR_ABANDONED, f"{name} descartada: {e}") from e
+                finally:
+                    _tls.call = None
 
         pool = self._safe_pool if safe else self._pool
         timeout = SAFE_TIMEOUT_S if safe else CALL_TIMEOUT_S
@@ -376,9 +522,11 @@ def _close_late_rpc(future: Future) -> None:
         return
 
     def close() -> None:
+        rpc = future.result()
         try:
-            future.result().CloseRPC()
+            rpc.CloseRPC()
         except Exception:
             pass
+        _abandon_rpc(rpc)
 
     threading.Thread(target=close, daemon=True).start()

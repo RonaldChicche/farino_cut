@@ -239,18 +239,14 @@ def test_tool_orientation_must_be_three_angles_in_range(tmp_path, orientation):
         assert c.put("/api/table", json={**table, "tool_orientation": [0, -360, 90]}).status_code == 200
 
 
-def test_real_cut_needs_a_finished_dry_run_with_the_same_job(tmp_path):
-    robot = FakeRobot(time_scale=1.0)
+def test_real_cut_runs_without_a_dry_run_first(tmp_path):
+    # Decisión del dueño (12 dic 2026): la simulación va en el aire y es opcional; se puede cortar de frente.
+    robot = FakeRobot(time_scale=200.0)
     with Client(create_app(tmp_path, lambda: robot)) as c:
-        job_id = plan_and_calibrate(c, upload(c, size=300.0))
+        job_id = plan_and_calibrate(c, upload(c))
         r = c.post(f"/api/jobs/{job_id}/run", json={"dry_run": False})
-        assert r.status_code == 409 and "Reproducir sin láser" in r.json()["detail"]
-
-        assert c.post(f"/api/jobs/{job_id}/run", json={"dry_run": True}).status_code == 200
-        assert c.post("/api/robot/stop").status_code == 200
-        wait_state(c, job_id, "stopped")
-        r = c.post(f"/api/jobs/{job_id}/run", json={"dry_run": False})
-        assert r.status_code == 409 and "Reproducir sin láser" in r.json()["detail"]
+        assert r.status_code == 200 and r.json()["dry_run"] is False
+        wait_state(c, job_id, "done")
 
 
 @pytest.mark.parametrize("dry_run", [True, False])

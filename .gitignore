@@ -16,3 +16,6 @@ dist/
 
 # Datos locales del servidor
 server/data/
+
+# Material de vídeo para redes (no entra en git)
+reel/

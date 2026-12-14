@@ -34,8 +34,9 @@ OFF_RETRIES = 3
 SETTLE_READS = 3
 TARGET_TOL_MM = 0.5
 DEFAULT_OUTPUT_VERIFY_S = 1.0
-WATCHDOG_S = 0.3
+WATCHDOG_S = 1.0  # en una esquina viva el FR10 frena casi a cero: con 0,3 s saltaba en pleno corte
 WATCHDOG_MM = 0.5
+DRY_RUN_AIR_MM = 20.0  # «Reproducir sin láser» va en el aire: misma ruta, todas las alturas +20 mm
 HALT_BUDGET_S = 3.0  # tope global de una parada de salidas, aunque el SDK esté colgado
 END_BUDGET_S = 1.5  # tope de la confirmación de la salida al terminar un trabajo
 POSE_TIMEOUT_S = 2.0
@@ -542,7 +543,8 @@ class Executor:
             self._robot.move_l(tgt, speed, 0.0)
             job.xy = list(step.to)
         elif step.op in ("plunge", "lift"):
-            job.z = step.z
+            # Sin láser nunca se baja a la mesa: raspar la herramienta no prueba nada.
+            job.z = step.z + (DRY_RUN_AIR_MM if cfg.dry_run else 0.0)
             tgt = pt(job.xy)
             self._robot.move_l(tgt, speed, 0.0)
         elif step.op == "line":

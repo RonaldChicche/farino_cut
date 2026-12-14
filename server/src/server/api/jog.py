@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from server.robot.port import RobotPort
+from server.robot.port import JOG_DEFAULT_STEP, RobotPort
 
 JOG_TIMEOUT_S = 0.3
 CANCELLED = "jog_cancelled"
@@ -46,7 +46,7 @@ class JogDeadman:
             return self._timer is not None
 
     def renew(self, axis: int, direction: int, speed: float, epoch: int | None = None,
-              start: bool = False) -> str | None:
+              start: bool = False, step: float = JOG_DEFAULT_STEP) -> str | None:
         """Mueve el jog. None si se acepta; si no, el código del rechazo.
 
         «jog_cancelled»: la pulsación fue interrumpida por una parada (Stop o jog/stop).
@@ -74,7 +74,7 @@ class JogDeadman:
             self._timer.daemon = True
             self._timer.start()
         # Fuera del candado: un robot colgado no retrasa cancel ni la parada de celda.
-        self._robot.jog(axis, direction, speed)
+        self._robot.jog(axis, direction, speed, step=step, restart=start)
         with self._lock:
             stopped_meanwhile = gen != self._generation
         if stopped_meanwhile:

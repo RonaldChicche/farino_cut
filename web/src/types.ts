@@ -321,7 +321,18 @@ export interface PlacedView extends PlacedPreview {
   tableKey: string
 }
 
-export type PoseFrame = 'base' | 'table'
+export type PoseFrame = 'base' | 'table' | 'flange'
+
+// POST /recipes/tools/calibrate-tcp: offset calculado; no se guarda ni se aplica.
+export interface TcpCalibrationResult {
+  tcp_offset: Vec6
+  reference: [number, number, number]
+  residual_rms_mm: number
+  residual_max_mm: number
+  residuals_mm: number[]
+  spread_deg: number
+  warnings: string[]
+}
 
 export interface CalibrateRequest {
   points: [Vec6, Vec6, Vec6]

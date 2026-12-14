@@ -125,14 +125,6 @@ def plan_job(body: PlanIn, s: Services = Depends(get_services)) -> dict[str, Any
     }
 
 
-def _dry_run_done(s: Services, job_id: str, record: PlanRecord) -> bool:
-    # Hasta el primer corte real, el último envío de este job_id es el dry_run.
-    if True not in record.started:
-        return False
-    snap = s.executor.status(job_id)
-    return snap is not None and snap["state"] == "done"
-
-
 def send_frame(s: Services, table: Table) -> None:
     try:
         s.robot.set_wobj(table.frame.wobj_id, frame_from_points(*table.points))
@@ -165,9 +157,8 @@ def run_job(job_id: str, body: RunIn, s: Services = Depends(get_services)) -> di
             raise HTTPException(409, "La mesa no está calibrada.")
         if not fits_table(record.cut, table.size_mm):
             raise HTTPException(409, "La pieza no cabe en la mesa.")
-        if not body.dry_run and not _dry_run_done(s, job_id, record):
-            raise HTTPException(409, "Primero ejecute «Reproducir sin láser» y espere a que termine.")
-        if not body.dry_run and table != record.dry_table:
+        # El operador decide si simula antes (12 dic 2026): el corte real no exige «Reproducir sin láser».
+        if not body.dry_run and record.dry_table is not None and table != record.dry_table:
             raise HTTPException(409, "La mesa cambió desde que se planeó. Vuelva a planear y a simular.")
         # Antes de tocar el robot: no se cambia la herramienta ni el marco de un trabajo en marcha.
         if s.executor.active() is not None:

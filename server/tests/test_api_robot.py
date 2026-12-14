@@ -16,14 +16,16 @@ class SpyRobot(FakeRobot):
     def __init__(self) -> None:
         super().__init__(time_scale=1.0)
         self.jogs: list[int] = []
+        self.jog_orders: list[tuple[int, float, bool]] = []
         self.jog_stops = 0
         self.tools: list[tuple[int, list[float]]] = []
         self.frames: list[str] = []
         self.connect_error: Exception | None = None
 
-    def jog(self, axis, direction, speed):
-        super().jog(axis, direction, speed)
+    def jog(self, axis, direction, speed, step=20.0, restart=False):
+        super().jog(axis, direction, speed, step, restart)
         self.jogs.append(axis)
+        self.jog_orders.append((axis, step, restart))
 
     def jog_stop(self):
         super().jog_stop()
@@ -213,10 +215,10 @@ class HangingJogRobot(SpyRobot):
         self.entered = threading.Event()
         self.release = threading.Event()
 
-    def jog(self, axis, direction, speed):
+    def jog(self, axis, direction, speed, step=20.0, restart=False):
         self.entered.set()
         self.release.wait(5)
-        super().jog(axis, direction, speed)
+        super().jog(axis, direction, speed, step, restart)
 
 
 def test_stop_does_not_wait_for_a_hung_jog_and_the_late_jog_is_stopped(tmp_path):
@@ -382,3 +384,60 @@ def test_output_test_locks_the_cell_when_the_output_cannot_be_turned_off(tmp_pat
         assert r.status_code == 503 and "bloqueada" in r.json()["detail"]
         assert c.get("/api/robot/status").json()["cell_locked"] is True
         assert c.post("/api/robot/output-test", json={"port": 0, "kind": "tool"}).status_code == 409
+
+
+def test_tcp_calibration_computes_the_offset_without_touching_the_robot(tmp_path):
+    from test_cell_tcp import TILTS, TOOL, flange_pose
+
+    robot = SpyRobot()
+    with Client(create_app(tmp_path, lambda: robot)) as c:
+        r = c.post("/api/recipes/tools/calibrate-tcp", json={"poses": [flange_pose(t) for t in TILTS]})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["tcp_offset"][:3] == pytest.approx(TOOL, abs=1e-3) and body["tcp_offset"][3:] == [0, 0, 0]
+        assert body["residual_max_mm"] < 1e-3 and body["warnings"] == []
+        assert robot.tools == []  # calcular no aplica nada
+
+        few = c.post("/api/recipes/tools/calibrate-tcp", json={"poses": [flange_pose(t) for t in TILTS[:3]]})
+        assert few.status_code == 422
+        same = c.post("/api/recipes/tools/calibrate-tcp", json={"poses": [flange_pose(TILTS[0])] * 4})
+        assert same.status_code == 422 and "parecidas" in same.json()["detail"]
+        short = c.post("/api/recipes/tools/calibrate-tcp", json={"poses": [[0, 0, 0]] * 4})
+        assert short.status_code == 422
+
+
+def test_flange_pose_is_served(tmp_path):
+    robot = SpyRobot()
+    with Client(create_app(tmp_path, lambda: robot)) as c:
+        assert c.get("/api/robot/pose", params={"frame": "flange"}).status_code == 200
+        assert robot.frames[-1] == "flange"
+
+
+def test_saving_a_new_offset_for_the_active_tool_requires_applying_it_again(tmp_path):
+    robot = SpyRobot()
+    with Client(create_app(tmp_path, lambda: robot)) as c:
+        recipe = tool(1, tool_id=7, offset=[1, 2, 3, 0, 0, 0])
+        recipe_id = c.post("/api/recipes/tools", json=recipe).json()["id"]
+        assert c.post("/api/robot/tool", json={"tool_recipe_id": recipe_id}).json()["active_tool_recipe_id"] == recipe_id
+        renamed = {**recipe, "name": "otro nombre"}
+        c.put(f"/api/recipes/tools/{recipe_id}", json=renamed)
+        assert c.get("/api/robot/status").json()["active_tool_recipe_id"] == recipe_id  # mismo offset: sigue activa
+        c.put(f"/api/recipes/tools/{recipe_id}", json={**renamed, "tcp_offset": [1, 2, 180, 0, 35, 0]})
+        assert c.get("/api/robot/status").json()["active_tool_recipe_id"] is None
+
+
+def test_jog_step_reaches_the_robot_and_is_bounded(tmp_path):
+    robot = SpyRobot()
+    with Client(create_app(tmp_path, lambda: robot)) as c:
+        r = c.post("/api/robot/jog", json={"axis": "z", "direction": -1, "speed": 5, "step": 2.5, "start": True})
+        assert r.status_code == 200
+        assert robot.jog_orders[-1] == (2, 2.5, True)
+        c.post("/api/robot/jog/stop")
+        c.post("/api/robot/jog", json={"axis": "x", "direction": 1, "speed": 5, "start": True})
+        assert robot.jog_orders[-1] == (0, 20.0, True)  # sin paso: el de siempre
+        c.post("/api/robot/jog/stop")
+        for bad in ({"axis": "x", "step": 0}, {"axis": "x", "step": 101}, {"axis": "rz", "step": 46}):
+            body = {"direction": 1, "speed": 5, "start": True, **bad}
+            assert c.post("/api/robot/jog", json=body).status_code == 422, bad
+        ok = c.post("/api/robot/jog", json={"axis": "ry", "direction": 1, "speed": 5, "step": 45, "start": True})
+        assert ok.status_code == 200

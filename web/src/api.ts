@@ -20,6 +20,7 @@ import type {
   PlanRequest,
   PlanResponse,
   PoseFrame,
+  TcpCalibrationResult,
   RobotStatus,
   TableConfig,
   ToolRecipe,
@@ -325,7 +326,13 @@ export const api = {
     },
     // `start` solo en la primera petición de cada pulsación; `epoch` en las renovaciones. Sin ninguno de los dos,
     // el servidor responde 409 «jog_cancelled» si ya se cortó.
-    jog(axis: JogAxis, direction: 1 | -1, speed: number, options: { start?: boolean; epoch?: number } = {}): Promise<JogResponse> {
+    // `step`: lo máximo que recorre la pulsación (mm o grados); sin él, el servidor usa su paso por defecto.
+    jog(
+      axis: JogAxis,
+      direction: 1 | -1,
+      speed: number,
+      options: { start?: boolean; epoch?: number; step?: number } = {},
+    ): Promise<JogResponse> {
       return send(
         'POST',
         '/robot/jog',
@@ -335,6 +342,7 @@ export const api = {
           speed,
           ...(options.start ? { start: true } : {}),
           ...(options.epoch === undefined ? {} : { epoch: options.epoch }),
+          ...(options.step === undefined ? {} : { step: options.step }),
         }),
       )
     },
@@ -391,6 +399,10 @@ export const api = {
       },
       remove(id: string): Promise<void> {
         return send('DELETE', `/recipes/tools/${enc(id)}`)
+      },
+      // Offset del TCP a partir de poses de la brida tocando la misma referencia; no guarda nada.
+      calibrateTcp(poses: Vec6[], perpendicular: Vec6 | null): Promise<TcpCalibrationResult> {
+        return send('POST', '/recipes/tools/calibrate-tcp', json({ poses, perpendicular }))
       },
     },
   },

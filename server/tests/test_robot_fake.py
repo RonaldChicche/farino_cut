@@ -77,3 +77,20 @@ def test_set_tool_is_reflected_in_the_state():
     assert robot.state().tool_id == 4
     with pytest.raises(ValueError):
         robot.pose("otro")
+
+
+def test_flange_pose_undoes_the_tool_offset():
+    from server.cell.table import _mat_mul, _rot_deg
+
+    robot = FakeRobot(time_scale=1.0)
+    robot.connect()
+    offset = [10.0, -5.0, 150.0, 0.0, 30.0, 0.0]
+    robot.set_tool(1, offset)
+    tcp = robot.pose("base")
+    flange = robot.pose("flange")
+    rf = _rot_deg(*flange[3:])
+    tip = [flange[i] + sum(rf[i][k] * offset[k] for k in range(3)) for i in range(3)]
+    assert tip == pytest.approx(tcp[:3], abs=1e-6)
+    rot = _mat_mul(rf, _rot_deg(*offset[3:]))
+    expected = _rot_deg(*tcp[3:])
+    assert [v for row in rot for v in row] == pytest.approx([v for row in expected for v in row], abs=1e-9)

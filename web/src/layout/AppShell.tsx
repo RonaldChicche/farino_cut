@@ -6,6 +6,7 @@ import { THEME_OPTIONS, useTheme, type ThemePreference } from '@/lib/theme'
 import { SCREENS, reTapScreen, useScreen, type ScreenId, type ScreenInfo } from '@/layout/routes'
 import { RobotStatus } from '@/layout/RobotStatus'
 import { StopButton } from '@/layout/StopButton'
+import { ReconnectButton } from '@/layout/ReconnectButton'
 import { ControlBanner } from '@/components/session/ControlBanner'
 import { DocumentScreen } from '@/screens/DocumentScreen'
 import { TableScreen } from '@/screens/TableScreen'
@@ -163,14 +164,15 @@ export function AppShell() {
           <div className="order-first min-w-0 flex-1">
             <RobotStatus />
           </div>
-          <div className="order-last shrink-0">
+          <div className="order-last flex shrink-0 items-center gap-2">
+            <ReconnectButton />
             <StopButton />
           </div>
         </header>
 
         <ControlBanner />
 
-        <main ref={mainRef} id="contenido" tabIndex={-1} className="flex-1 px-4 pt-6 pb-28 outline-none md:px-8 md:pt-8 md:pb-10">
+        <main ref={mainRef} id="contenido" tabIndex={-1} className="flex-1 px-4 pt-6 pb-[calc(7rem+var(--jog-panel-h,0px))] outline-none md:px-8 md:pt-8 md:pb-[calc(2.5rem+var(--jog-panel-h,0px))] lg:pr-[calc(2rem+var(--jog-panel-w,0px))]">
           <div className="mx-auto w-full max-w-5xl">
             <div className="mb-6 md:hidden">
               <ThemeSelector preference={preference} onChange={setPreference} />

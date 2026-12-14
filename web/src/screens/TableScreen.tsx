@@ -6,6 +6,8 @@ import { errorMessage } from '@/api'
 import { TablePreview } from '@/components/table/TablePreview'
 import { TableSizeForm } from '@/components/table/TableSizeForm'
 import { CalibrationWizard } from '@/components/table/CalibrationWizard'
+import { JogPanel, OpenJogButton } from '@/components/table/JogPanel'
+import { ToolCalibrationWizard } from '@/components/table/ToolCalibrationWizard'
 import { LaserOutputForm } from '@/components/table/LaserOutputForm'
 import { useAppStore, useControlHint } from '@/store'
 import type { Vec6 } from '@/types'
@@ -73,9 +75,13 @@ export function TableScreen() {
 
   return (
     <section className="flex flex-col gap-6">
+      <JogPanel blockedReason={blockedReason} />
       <header className="flex flex-col gap-2">
         <p className="text-sm font-semibold tracking-wider text-muted-foreground uppercase">Paso 2 de 5</p>
-        <h1 className="text-4xl font-semibold tracking-tight">Mesa</h1>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-4xl font-semibold tracking-tight">Mesa</h1>
+          <OpenJogButton />
+        </div>
         <p className="max-w-prose text-muted-foreground">
           Defina el tamaño de la mesa y calíbrela con tres puntos del brazo. Así las coordenadas de los cortes
           coinciden con la mesa real.
@@ -151,6 +157,11 @@ export function TableScreen() {
           <div className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-4 md:p-5">
             <h2 className="text-lg font-semibold tracking-tight">Salida del láser</h2>
             <LaserOutputForm disabledReason={laserBlockReason} testBlockReason={blockedReason} />
+          </div>
+
+          <div className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-4 md:p-5">
+            <h2 className="text-lg font-semibold tracking-tight">Calibración de la herramienta (TCP)</h2>
+            <ToolCalibrationWizard blockedReason={blockedReason} />
           </div>
 
           <div className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-4 md:p-5">

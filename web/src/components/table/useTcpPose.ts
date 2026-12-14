@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
 import { api, errorMessage } from '@/api'
-import type { Vec6 } from '@/types'
+import type { PoseFrame, Vec6 } from '@/types'
 
 const POSE_MS = 250
 
-// Pose del TCP en la base, leída mientras `enabled` (la pantalla está abierta y el robot conectado).
-export function useTcpPose(enabled: boolean) {
+// Pose del TCP en la base (o de la brida), leída mientras `enabled` (pantalla abierta y robot conectado).
+export function useTcpPose(enabled: boolean, frame: PoseFrame = 'base') {
   const [state, setState] = useState<{ pose: Vec6 | null; error: string | null }>({ pose: null, error: null })
 
   useEffect(() => {
@@ -16,7 +16,7 @@ export function useTcpPose(enabled: boolean) {
       if (inFlight) return
       inFlight = true
       api.robot
-        .pose('base')
+        .pose(frame)
         .then((pose) => {
           if (active) setState({ pose, error: null })
         })
@@ -34,7 +34,7 @@ export function useTcpPose(enabled: boolean) {
       active = false
       window.clearInterval(id)
     }
-  }, [enabled])
+  }, [enabled, frame])
 
   return state
 }
